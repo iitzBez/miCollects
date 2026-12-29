@@ -3260,8 +3260,23 @@ async function cloudDeleteItem(id) {
 
 async function cloudPushSettings() {
   if (!cloudEnabled || !cloudUser || !cloudSettingsReady) return;
-  const { lastSynced, ...rest } = settings; // sync timestamp itself stays device-local, never synced
-  try { await fbDb.collection("users").doc(cloudUser.uid).collection("meta").doc("settings").set(rest); } catch (e) {}
+  // sync timestamp stays device-local; geminiKey is never written to Firestore in the clear -- it's
+  // sent encrypted (see settings-encrypt.js) and only ever comes back through settings-decrypt.js.
+  const { lastSynced, geminiKey, ...rest } = settings;
+  try {
+    if (geminiKey) {
+      const idToken = await cloudUser.getIdToken();
+      const res = await fetch("/api/settings-encrypt", {
+        method: "POST", headers: { "content-type": "application/json", authorization: "Bearer " + idToken },
+        body: JSON.stringify({ value: geminiKey })
+      });
+      // Bail without writing on failure -- set() replaces the whole doc, so pushing `rest` without a
+      // geminiKeyEnc here would silently wipe out whatever was already synced from a prior success.
+      if (!res.ok) return;
+      rest.geminiKeyEnc = (await res.json()).token;
+    }
+    await fbDb.collection("users").doc(cloudUser.uid).collection("meta").doc("settings").set(rest);
+  } catch (e) {}
 }
 
 /* Pulls every remote item newer than the local copy, downloads its photos (in parallel, across all
@@ -3334,7 +3349,21 @@ async function cloudPullAll(silent) {
       // another device landed in settings/localStorage right away, but the CURRENT page kept
       // rendering whatever data-theme attribute it already had until the next full reload (which is
       // why it only ever "fixed itself" on a hard refresh or relaunch, never live mid-session).
-      if (metaDoc.exists) { Object.assign(settings, metaDoc.data()); saveSettings(); applyTheme(); }
+      if (metaDoc.exists) {
+        const { geminiKeyEnc, ...remoteSettings } = metaDoc.data();
+        Object.assign(settings, remoteSettings);
+        if (geminiKeyEnc) {
+          try {
+            const idToken = await cloudUser.getIdToken();
+            const res = await fetch("/api/settings-decrypt", {
+              method: "POST", headers: { "content-type": "application/json", authorization: "Bearer " + idToken },
+              body: JSON.stringify({ token: geminiKeyEnc })
+            });
+            if (res.ok) settings.geminiKey = (await res.json()).value;
+          } catch (e) {}
+        }
+        saveSettings(); applyTheme();
+      }
     } catch (e) {}
     if (!stillCurrent()) return;
     // Only from here on is it safe to push this device's settings -- see cloudSettingsReady's own
