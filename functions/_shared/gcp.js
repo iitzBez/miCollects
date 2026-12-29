@@ -218,3 +218,15 @@ export async function listAllFirebaseUsers(env) {
     providers: (u.providerUserInfo || []).map(p => p.providerId)
   }));
 }
+
+// One uid per accounts:delete call (no documented bulk-delete) -- caller loops for several uids.
+export async function deleteFirebaseUser(env, uid) {
+  const sa = serviceAccount(env);
+  const { access_token } = await mintAccessToken(env, "https://www.googleapis.com/auth/identitytoolkit");
+  const res = await fetch(`https://identitytoolkit.googleapis.com/v1/projects/${sa.project_id}/accounts:delete`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${access_token}`, "content-type": "application/json" },
+    body: JSON.stringify({ localId: uid })
+  });
+  if (!res.ok) throw new Error(`Couldn't delete ${uid}: ` + (await res.text()));
+}
