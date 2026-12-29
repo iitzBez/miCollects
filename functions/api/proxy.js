@@ -11,6 +11,7 @@
 const UA = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36";
 const MAX_BYTES = 8 * 1024 * 1024;
 const TIMEOUT_MS = 15000;
+const MAX_REDIRECTS = 5;
 
 function isBlockedHost(hostname) {
   const h = hostname.toLowerCase();
@@ -40,15 +41,32 @@ export async function onRequestGet({ request }) {
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   let upstream;
   try {
-    upstream = await fetch(parsed.href, {
-      redirect: "follow",
-      signal: controller.signal,
-      headers: {
-        "User-Agent": UA,
-        "Accept": "text/html,application/xhtml+xml,image/avif,image/webp,image/*,*/*;q=0.8",
-        "Accept-Language": "en-ZA,en;q=0.9"
+    // "redirect: follow" would let a server pass the isBlockedHost check on its own URL, then
+    // 302 to an internal/metadata address that's never re-validated -- so each hop is followed and
+    // checked manually instead, same as the first.
+    let current = parsed;
+    for (let hop = 0; ; hop++) {
+      const res = await fetch(current.href, {
+        redirect: "manual",
+        signal: controller.signal,
+        headers: {
+          "User-Agent": UA,
+          "Accept": "text/html,application/xhtml+xml,image/avif,image/webp,image/*,*/*;q=0.8",
+          "Accept-Language": "en-ZA,en;q=0.9"
+        }
+      });
+      if (res.status >= 300 && res.status < 400 && res.headers.get("location")) {
+        if (hop >= MAX_REDIRECTS) return new Response("Too many redirects", { status: 502 });
+        let next;
+        try { next = new URL(res.headers.get("location"), current); } catch (e) { return new Response("Invalid redirect", { status: 502 }); }
+        if (!/^https?:$/.test(next.protocol)) return new Response("Unsupported protocol", { status: 400 });
+        if (isBlockedHost(next.hostname)) return new Response("That address can't be fetched", { status: 400 });
+        current = next;
+        continue;
       }
-    });
+      upstream = res;
+      break;
+    }
   } catch (e) {
     return new Response("Couldn't reach that address", { status: 502 });
   } finally {
