@@ -64,16 +64,14 @@ export async function requireFirebaseUser(request, env) {
   return verifyFirebaseIdToken(env, m[1]);
 }
 
-/* ---------- OAuth2 access token for Firestore REST calls ---------- */
-let tokenCache = { token: null, expiresAt: 0 };
-async function getAccessToken(env) {
-  if (tokenCache.token && Date.now() < tokenCache.expiresAt - 60000) return tokenCache.token;
+/* ---------- OAuth2 access tokens (JWT-bearer flow, one per scope needed) ---------- */
+async function mintAccessToken(env, scope) {
   const sa = serviceAccount(env);
   const key = await importPrivateKey(sa.private_key);
   const now = Math.floor(Date.now() / 1000);
   const assertion = await signRS256({
     iss: sa.client_email,
-    scope: "https://www.googleapis.com/auth/datastore",
+    scope,
     aud: "https://oauth2.googleapis.com/token",
     iat: now,
     exp: now + 3600
@@ -85,6 +83,15 @@ async function getAccessToken(env) {
   });
   if (!res.ok) throw new Error("Couldn't get a Google access token: " + (await res.text()));
   const { access_token, expires_in } = await res.json();
+  return { access_token, expires_in };
+}
+
+// Used for Firestore REST calls -- cached per-isolate since it's on the hot path for every passkey
+// request, unlike the Identity Toolkit token below which is only needed for admin user listing.
+let tokenCache = { token: null, expiresAt: 0 };
+async function getAccessToken(env) {
+  if (tokenCache.token && Date.now() < tokenCache.expiresAt - 60000) return tokenCache.token;
+  const { access_token, expires_in } = await mintAccessToken(env, "https://www.googleapis.com/auth/datastore");
   tokenCache = { token: access_token, expiresAt: Date.now() + expires_in * 1000 };
   return access_token;
 }
@@ -180,4 +187,34 @@ export async function listPasskeyCredentialsForUid(env, uid) {
       const credentialId = name.slice(name.lastIndexOf("/") + 1);
       return { credentialId, transports: (r.document.fields.transports?.arrayValue?.values || []).map(v => v.stringValue) };
     });
+}
+
+/* ---------- Firebase Authentication user list (admin use only) ---------- */
+// accounts:batchGet is the real account list (Firestore's "users" collection has no documents of its
+// own -- it's just a path prefix for each uid's items/meta subcollections), paginated at up to 1000
+// per page via nextPageToken until the response stops returning one.
+export async function listAllFirebaseUsers(env) {
+  const sa = serviceAccount(env);
+  const { access_token } = await mintAccessToken(env, "https://www.googleapis.com/auth/identitytoolkit");
+  let users = [];
+  let pageToken;
+  do {
+    const url = new URL(`https://identitytoolkit.googleapis.com/v1/projects/${sa.project_id}/accounts:batchGet`);
+    url.searchParams.set("maxResults", "1000");
+    if (pageToken) url.searchParams.set("nextPageToken", pageToken);
+    const res = await fetch(url, { headers: { authorization: `Bearer ${access_token}` } });
+    if (!res.ok) throw new Error("Couldn't list users: " + (await res.text()));
+    const data = await res.json();
+    users = users.concat(data.users || []);
+    pageToken = data.nextPageToken;
+  } while (pageToken);
+  return users.map(u => ({
+    uid: u.localId,
+    email: u.email || null,
+    emailVerified: !!u.emailVerified,
+    disabled: !!u.disabled,
+    createdAt: u.createdAt ? new Date(+u.createdAt).toISOString() : null,
+    lastLoginAt: u.lastLoginAt ? new Date(+u.lastLoginAt).toISOString() : null,
+    providers: (u.providerUserInfo || []).map(p => p.providerId)
+  }));
 }
